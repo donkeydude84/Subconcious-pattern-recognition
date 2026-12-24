@@ -609,3 +609,28 @@ export function getOrCreateSessionId(): string {
   }
   return memorySessionId;
 }
+
+export function clearAllLocalData(): void {
+  if (hasLocalStorage()) {
+    for (const key of Object.values(KEYS)) {
+      try {
+        window.localStorage.removeItem(key);
+      } catch {
+        // Ignore individual storage removal errors
+      }
+    }
+    try {
+      window.localStorage.removeItem('subtext_checkout_intents_v1');
+    } catch {
+      // Ignore
+    }
+  }
+  if (hasSessionStorage()) {
+    try {
+      window.sessionStorage.removeItem(KEYS.SESSION);
+    } catch {
+      // Ignore
+    }
+  }
+  memorySessionId = null;
+}

@@ -51,11 +51,17 @@ function parseRecommendedIntent(raw: unknown): CheckoutIntent | undefined {
   return undefined;
 }
 
-function buildHeaders(devHeaders?: DevEntitlementHeaders): Record<string, string> {
+function buildHeaders(
+  devHeaders?: DevEntitlementHeaders,
+  authUid?: string | null
+): Record<string, string> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     'x-subtext-session': getOrCreateSessionId(),
   };
+  if (authUid && /^[a-zA-Z0-9_-]{6,128}$/.test(authUid)) {
+    headers['x-subtext-uid'] = authUid;
+  }
   if (devHeaders) {
     headers['x-dev-tier'] = devHeaders.tier;
     headers['x-dev-first-case'] = String(Boolean(devHeaders.firstCaseFile));
@@ -66,12 +72,12 @@ function buildHeaders(devHeaders?: DevEntitlementHeaders): Record<string, string
 
 export async function postAnalyzeEntry(
   payload: Omit<AnalyzeRequestPayload, 'userTier'>,
-  options?: { signal?: AbortSignal; devHeaders?: DevEntitlementHeaders }
+  options?: { signal?: AbortSignal; devHeaders?: DevEntitlementHeaders; authUid?: string | null }
 ): Promise<AnalysisResult> {
   const res = await fetch('/api/analyze', {
     method: 'POST',
     credentials: 'same-origin',
-    headers: buildHeaders(options?.devHeaders),
+    headers: buildHeaders(options?.devHeaders, options?.authUid),
     body: JSON.stringify(payload),
     signal: options?.signal,
   });
@@ -105,12 +111,12 @@ export async function postSynthesizeLedger(
     requestFirstCaseFile?: boolean;
     requestDeepAudit?: boolean;
   },
-  options?: { signal?: AbortSignal; devHeaders?: DevEntitlementHeaders }
+  options?: { signal?: AbortSignal; devHeaders?: DevEntitlementHeaders; authUid?: string | null }
 ): Promise<LedgerSynthesisResult> {
   const res = await fetch('/api/synthesize', {
     method: 'POST',
     credentials: 'same-origin',
-    headers: buildHeaders(options?.devHeaders),
+    headers: buildHeaders(options?.devHeaders, options?.authUid),
     body: JSON.stringify(payload),
     signal: options?.signal,
   });
@@ -135,6 +141,103 @@ export async function postSynthesizeLedger(
     );
   }
   return data as LedgerSynthesisResult;
+}
+
+export async function postDeepAudit(
+  payload: {
+    entries: CompactLedgerEntry[];
+    voiceMode: VoiceMode;
+  },
+  options?: { signal?: AbortSignal; devHeaders?: DevEntitlementHeaders; authUid?: string | null }
+): Promise<LedgerSynthesisResult> {
+  const res = await fetch('/api/deep-audit', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: buildHeaders(options?.devHeaders, options?.authUid),
+    body: JSON.stringify(payload),
+    signal: options?.signal,
+  });
+
+  const data = (await res.json().catch(() => ({}))) as Partial<LedgerSynthesisResult> & {
+    error?: string;
+    code?: string;
+    upgradeRequired?: boolean;
+    retryable?: boolean;
+    recommendedIntent?: unknown;
+    retryAfterSec?: unknown;
+  };
+  if (!res.ok) {
+    throw new SubtextApiError(
+      data.error || 'Failed to run Deep Pattern Audit.',
+      res.status,
+      data.code,
+      Boolean(data.upgradeRequired),
+      Boolean(data.retryable),
+      parseRecommendedIntent(data.recommendedIntent),
+      typeof data.retryAfterSec === 'number' ? data.retryAfterSec : undefined
+    );
+  }
+  return data as LedgerSynthesisResult;
+}
+
+export interface BillingCheckoutResponse {
+  ok: true;
+  mode: 'stripe' | 'placeholder';
+  checkoutIntent: CheckoutIntent;
+  amountCents: number;
+  currency: 'usd';
+  interval: 'month' | 'year' | 'one_time';
+  unlockedAtEntry?: number;
+  checkoutUrl: string;
+  message: string;
+}
+
+export async function postBillingCheckout(payload: {
+  intent: CheckoutIntent;
+  entryCount?: number;
+  email?: string | null;
+  uid?: string | null;
+}): Promise<BillingCheckoutResponse> {
+  const endpoint =
+    payload.intent === 'deep_audit_29'
+      ? '/api/billing/checkout/deep-audit'
+      : '/api/billing/checkout/archive';
+
+  const body =
+    payload.intent === 'deep_audit_29'
+      ? {
+          entryCount: payload.entryCount ?? 0,
+          email: payload.email ?? undefined,
+          uid: payload.uid ?? undefined,
+        }
+      : {
+          plan: payload.intent,
+          email: payload.email ?? undefined,
+          uid: payload.uid ?? undefined,
+        };
+
+  const res = await fetch(endpoint, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: buildHeaders(undefined, payload.uid),
+    body: JSON.stringify(body),
+  });
+
+  const data = (await res.json().catch(() => ({}))) as Partial<BillingCheckoutResponse> & {
+    error?: string;
+    code?: string;
+  };
+  if (!res.ok) {
+    throw new SubtextApiError(
+      data.error || 'Unable to start checkout session.',
+      res.status,
+      data.code,
+      res.status === 402 || res.status === 403,
+      false,
+      payload.intent
+    );
+  }
+  return data as BillingCheckoutResponse;
 }
 
 export async function postLeadCapture(payload: {

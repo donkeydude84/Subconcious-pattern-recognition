@@ -91,11 +91,56 @@ Verified with zero POST submissions (`Run Read` / `Save Briefing` not submitted)
 
 ---
 
+## PWA, Security, Firebase Auth/Firestore, `/api/deep-audit`, & Stripe Checkout Pass
+
+### Upgrades Shipped
+1. **Security & API Routes**:
+   - `POST /api/analyze` (`gemini-helium` primary, native audio + strict JSON Schema v2) now runs a **deterministic crisis keyword pre-check** (`server/crisisCheck.ts`) **before** rate limiting or Gemini inference, returning an instant clinical `crisis_flag: true` response (`locked_fields: []`) that is never rate-limited or paywalled.
+   - Uploaded audio buffers are decoded in memory to validate byte length and **explicitly zeroed and discarded** (`audioBuffer.fill(0); audioBuffer = null; cleanAudioBase64 = undefined;`) inside `finally` after inference.
+   - Per-IP daily rate limiting (`server/middleware/rateLimit.ts`): unauthenticated anonymous Free users are capped at **3 reads/day per IP** (`FREE_ANONYMOUS_DAILY_MAX`, default `3`), returning HTTP `429` (`code: "FREE_ANONYMOUS_DAILY_LIMIT"`, `upgradeRequired: true`, `recommendedIntent: "pro_annual"`).
+   - Added `POST /api/deep-audit` powered by `gemini-4-carbon` (`GEMINI_DEEP_AUDIT_MODEL`) for Entry #10 synthesis (up to 30 compact records).
+2. **Auth, Longitudinal Memory & Data Controls**:
+   - Entry #1 continues to work with **zero login** using `localStorage`.
+   - Added `src/lib/firebase.ts` (Google Sign-In + Firebase Auth + Firestore, failing gracefully when `VITE_FIREBASE_*` env vars are unset).
+   - Added `src/lib/firestoreLedger.ts` (`toCompactLedgerTokenBudget` bounding records to ~120–150 tokens with zero raw audio or full transcripts). On every `/api/analyze` request when signed in, the last 20 compact Ledger Records are fetched from Firestore and merged into `PREVIOUS_ENTRIES` so recurring loops increment `loops_caught_delta`.
+   - Added `src/components/SettingsModal.tsx` (opened via header gear button) with Google Sign-In/Sign Out, **Export JSON Backup**, and 2-step **Delete All Data** (wiping `localStorage` + `sessionStorage` via `clearAllLocalData()` and Firestore records when signed in).
+3. **PWA & Publishing**:
+   - Generated dark-mode obsidian icons (`public/icons/icon-192.png`, `icon-512.png`, `icon-maskable-512.png`, `apple-touch-icon.png`) and `public/og-card.png` (`1200×630`) in `#07080A` obsidian + `#1F242D` slate frame + `#ECEAE4`/`#D9383A` crimson accents.
+   - Added `public/manifest.json` (`standalone`, `#07080A`), `public/sw.js` (`subtext-pwa-v1`, network-only `/api/*`, SWR images/icons, network-first HTML fallback), registered `/sw.js` in `src/main.tsx`, and added PWA + Open Graph + Twitter Card meta tags in `index.html`.
+   - Mounted `server/routes/billingRouter.ts`: `POST /api/billing/checkout/archive` (`pro_monthly` `$14.99/mo`, `pro_annual` `$119/yr`), `POST /api/billing/checkout/deep-audit` (`$29` one-time, enforcing Entry #10 unlock threshold: `403 ENTRY_THRESHOLD_NOT_MET` below Entry #10), and `POST /api/billing/webhook`. Automatically switches from placeholder JSON to live Stripe Checkout sessions when `STRIPE_SECRET_KEY` and `STRIPE_PRICE_*` are set.
+
+### Automated Verification Results (Latest Pass)
+
+| Command | Result | Key Output |
+| --- | --- | --- |
+| `npm run typecheck` (`tsc -b --noEmit`) | **PASS** (exit `0`) | Zero errors across `tsconfig.app.json`, `tsconfig.node.json`, `tsconfig.test.json` |
+| `npm run lint` (`tsc -b --noEmit`) | **PASS** (exit `0`) | Zero TypeScript errors |
+| `npm test` (`tsx --test server/__tests__/*.test.ts`) | **PASS** (exit `0`) | `60/60` tests passing across `22` suites (including `server/__tests__/pwaAndSecurity.test.ts`) |
+| `npm run verify` (`node scripts/verify-subtext.mjs`) | **PASS** (exit `0`) | `VERIFY_SUBTEXT: PASS` (static, asset, PWA, security, runtime, monetization & sample-case assertions) |
+| `npm run build` (`vite build`) | **PASS** (exit `0`) | Built in `1.35s`; verified `dist/manifest.json`, `dist/sw.js`, `dist/og-card.png`, `dist/icons/*` |
+| `rg -n "as any" src/ server/ server.ts` | **PASS** | `NO_AS_ANY` (zero `as any` casts) |
+
+### Live HTTP Smoke Tests (`http://127.0.0.1:3000`, Daemon Server)
+
+| Check | Status | Verified Payload / Behavior |
+| --- | --- | --- |
+| `GET /api/health` | **200** | `model: "gemini-helium"`, `deepAuditModel: "gemini-4-carbon"`, `freeAnonymousDailyLimit: 3`, `stripeConfigured: false` |
+| `GET /manifest.json`, `/sw.js`, `/icons/icon-192.png`, `/og-card.png` | **200** | Valid content types; `/sw.js` returns `Service-Worker-Allowed: /` |
+| `POST /api/analyze` (crisis keyword) | **200** | Instant `crisis_flag: true`, `voice_mode_applied: "clinical"`, `primary_archetype: ""`, `locked_fields: []` |
+| `POST /api/analyze` (anonymous Free oversized audio ×3, then 4th) | **413 ×3, 429** | 4th returns `code: "FREE_ANONYMOUS_DAILY_LIMIT"`, `upgradeRequired: true` |
+| `POST /api/analyze` (crisis keyword **after** 3/day cap hit) | **200** | Never blocked by rate limit (`crisis_flag: true`) |
+| `POST /api/deep-audit` (Free spoof `userTier: "pro"`) | **402** | `code: "TIER_REQUIRED"`, `recommendedIntent: "deep_audit_29"` |
+| `POST /api/billing/checkout/archive` (`pro_annual`) | **200** | Placeholder mode, `amountCents: 11900` (`$119/yr`) |
+| `POST /api/billing/checkout/deep-audit` (`entryCount: 4` / `10`) | **403 / 200** | `403 ENTRY_THRESHOLD_NOT_MET` at #4; `200` placeholder `amountCents: 2900` (`$29`) at #10 |
+
+---
+
 ## Remaining Manual Checks
 
-1. **Stripe / Billing Checkout URLs**: Set `VITE_CHECKOUT_URL_PRO_ANNUAL`, `VITE_CHECKOUT_URL_PRO_MONTHLY`, and `VITE_CHECKOUT_URL_DEEP_AUDIT` in production env config so the Upgrade Sheet CTA launches live checkout.
-2. **Production Auth & Entitlements**: Replace the stub lookup in `resolveUserEntitlement` (`server/routes/analysisRouter.ts`) with verified session/billing DB lookup and ensure `ALLOW_DEV_TIER_HEADER` is unset in production.
-3. **Persistent Lead Webhook**: Set `LEAD_WEBHOOK_URL` (e.g., Resend/ConvertKit/CRM endpoint) so `POST /api/leads` forwards beyond the bounded 500-entry in-memory ring.
-4. **Real Android Device Audio Test**: Test live mic recording, the 1-tap `Record with device mic` native recorder fallback (`<input accept="audio/*" capture>`), and `Upload audio` on an Android device over HTTPS.
-5. **Optional Static Audio Stems**: Drop bespoke royalty-free ambient stems into `public/audio/archetypes/<slug>.mp3` if you want pre-rendered audio files instead of the built-in Web Audio harmonic drone fallback.
-6. **Persistent Rate Limiter Store (multi-instance prod)**: Move `createTieredRateLimiter` buckets from in-memory `Map` to Redis/Upstash if deploying across multiple server instances.
+1. **Firebase Configuration**: Add `VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_AUTH_DOMAIN`, `VITE_FIREBASE_PROJECT_ID`, `VITE_FIREBASE_STORAGE_BUCKET`, `VITE_FIREBASE_MESSAGING_SENDER_ID`, and `VITE_FIREBASE_APP_ID` in `.env.local` / hosting env to activate live Google Sign-In and Firestore longitudinal sync.
+2. **Stripe Checkout Activation**: Set `STRIPE_SECRET_KEY`, `STRIPE_PRICE_PRO_MONTHLY`, `STRIPE_PRICE_PRO_ANNUAL`, `STRIPE_PRICE_DEEP_AUDIT`, and `STRIPE_WEBHOOK_SECRET` (or `VITE_CHECKOUT_URL_*` payment links) to switch billing routes from placeholder mode to live Stripe Checkout.
+3. **Production Auth & Entitlements**: Replace the stub lookup in `resolveUserEntitlement` (`server/routes/analysisRouter.ts`) with verified Firebase ID token / Stripe billing lookup and ensure `ALLOW_DEV_TIER_HEADER` is unset in production.
+4. **Persistent Lead Webhook**: Set `LEAD_WEBHOOK_URL` (e.g., Resend/ConvertKit/CRM endpoint) so `POST /api/leads` forwards beyond the bounded 500-entry in-memory ring.
+5. **Real Android Device Audio & PWA Install Test**: Test live mic recording, the 1-tap `Record with device mic` native recorder fallback (`<input accept="audio/*" capture>`), `Upload audio`, and Add to Home Screen over HTTPS.
+6. **Optional Static Audio Stems**: Drop bespoke royalty-free ambient stems into `public/audio/archetypes/<slug>.mp3` if you want pre-rendered audio files instead of the built-in Web Audio harmonic drone fallback.
+7. **Persistent Rate Limiter Store (multi-instance prod)**: Move `createTieredRateLimiter` buckets from in-memory `Map` to Redis/Upstash if deploying across multiple server instances.

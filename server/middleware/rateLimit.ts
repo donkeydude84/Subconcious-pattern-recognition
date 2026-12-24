@@ -13,6 +13,7 @@ export interface TieredRateLimitConfig {
   analyze: { free: BucketRule; pro: BucketRule };
   synthesize: { free: BucketRule; pro: BucketRule };
   leads: { free: BucketRule; pro: BucketRule };
+  anonymousDaily: BucketRule;
 }
 
 export interface RateLimitDecision {
@@ -22,7 +23,7 @@ export interface RateLimitDecision {
   retryAfterSec: number;
   scope: RateLimitScope;
   tier: UserTier;
-  code: 'OK' | 'FREE_RATE_LIMITED' | 'RATE_LIMITED';
+  code: 'OK' | 'FREE_RATE_LIMITED' | 'FREE_ANONYMOUS_DAILY_LIMIT' | 'RATE_LIMITED';
   upgradeRequired: boolean;
   recommendedIntent?: 'pro_annual';
 }
@@ -59,10 +60,15 @@ export const DEFAULT_RATE_LIMITS: TieredRateLimitConfig = {
     free: { max: 10, windowMs: 60 * 60 * 1000 },
     pro: { max: 10, windowMs: 60 * 60 * 1000 },
   },
+  anonymousDaily: {
+    max: readPositiveIntEnv('FREE_ANONYMOUS_DAILY_MAX', 3),
+    windowMs: 24 * 60 * 60 * 1000,
+  },
 };
 
 const SESSION_COOKIE_NAME = 'subtext_sid';
 const SESSION_ID_REGEX = /^[a-zA-Z0-9_-]{8,80}$/;
+const UID_REGEX = /^[a-zA-Z0-9_-]{6,128}$/;
 const MAX_BUCKETS = 1000;
 
 function parseCookieValue(cookieHeader: string | undefined, name: string): string | null {
@@ -99,6 +105,18 @@ export function resolveSessionId(req: Request, res: Response): string {
   return generated;
 }
 
+export function resolveAuthUserId(req: Request): string | null {
+  const authUser = (req as Request & { user?: { uid?: unknown } }).user;
+  if (typeof authUser?.uid === 'string' && UID_REGEX.test(authUser.uid.trim())) {
+    return authUser.uid.trim();
+  }
+  const fromHeader = req.header('x-subtext-uid')?.trim();
+  if (fromHeader && UID_REGEX.test(fromHeader)) {
+    return fromHeader;
+  }
+  return null;
+}
+
 export function getClientIp(req: Request): string {
   return (req.ip || req.socket?.remoteAddress || 'unknown').trim();
 }
@@ -108,6 +126,7 @@ export function createTieredRateLimiter(overrides?: Partial<TieredRateLimitConfi
     analyze: overrides?.analyze ?? DEFAULT_RATE_LIMITS.analyze,
     synthesize: overrides?.synthesize ?? DEFAULT_RATE_LIMITS.synthesize,
     leads: overrides?.leads ?? DEFAULT_RATE_LIMITS.leads,
+    anonymousDaily: overrides?.anonymousDaily ?? DEFAULT_RATE_LIMITS.anonymousDaily,
   };
 
   const buckets = new Map<string, number[]>();
@@ -130,6 +149,7 @@ export function createTieredRateLimiter(overrides?: Partial<TieredRateLimitConfi
     sessionId: string;
     tier: UserTier;
     scope: RateLimitScope;
+    isAuthenticated?: boolean;
     now?: number;
   }): RateLimitDecision {
     const now = params.now ?? Date.now();
@@ -140,8 +160,40 @@ export function createTieredRateLimiter(overrides?: Partial<TieredRateLimitConfi
       config.analyze.pro.windowMs,
       config.synthesize.free.windowMs,
       config.synthesize.pro.windowMs,
-      config.leads.free.windowMs
+      config.leads.free.windowMs,
+      config.anonymousDaily.windowMs
     );
+
+    // Check daily per-IP cap for anonymous free analyze calls (default: 3/day)
+    const enforceAnonDaily =
+      params.scope === 'analyze' &&
+      params.tier === 'free' &&
+      params.isAuthenticated === false;
+    const anonKey = `anon-day:analyze:${params.ip}`;
+    const anonCutoff = now - config.anonymousDaily.windowMs;
+    const anonHits = enforceAnonDaily
+      ? (buckets.get(anonKey) ?? []).filter((ts) => ts > anonCutoff)
+      : [];
+
+    if (enforceAnonDaily && anonHits.length >= config.anonymousDaily.max) {
+      buckets.set(anonKey, anonHits);
+      const oldestAnon = anonHits[0] ?? now;
+      const retryAfterSec = Math.max(
+        1,
+        Math.ceil((oldestAnon + config.anonymousDaily.windowMs - now) / 1000)
+      );
+      return {
+        allowed: false,
+        limit: config.anonymousDaily.max,
+        remaining: 0,
+        retryAfterSec,
+        scope: params.scope,
+        tier: params.tier,
+        code: 'FREE_ANONYMOUS_DAILY_LIMIT',
+        upgradeRequired: true,
+        recommendedIntent: 'pro_annual',
+      };
+    }
 
     const ipKey = `ip:${params.scope}:${params.tier}:${params.ip}`;
     const sidKey = `sid:${params.scope}:${params.tier}:${params.sessionId}`;
@@ -175,13 +227,32 @@ export function createTieredRateLimiter(overrides?: Partial<TieredRateLimitConfi
     sidHits.push(now);
     buckets.set(ipKey, ipHits);
     buckets.set(sidKey, sidHits);
+    if (enforceAnonDaily) {
+      anonHits.push(now);
+      buckets.set(anonKey, anonHits);
+    }
     pruneStale(now, maxWindowMs);
 
     const maxUsed = Math.max(ipHits.length, sidHits.length);
+    const standardRemaining = Math.max(0, rule.max - maxUsed);
+    if (enforceAnonDaily) {
+      const anonRemaining = Math.max(0, config.anonymousDaily.max - anonHits.length);
+      return {
+        allowed: true,
+        limit: Math.min(rule.max, config.anonymousDaily.max),
+        remaining: Math.min(standardRemaining, anonRemaining),
+        retryAfterSec: 0,
+        scope: params.scope,
+        tier: params.tier,
+        code: 'OK',
+        upgradeRequired: false,
+      };
+    }
+
     return {
       allowed: true,
       limit: rule.max,
-      remaining: Math.max(0, rule.max - maxUsed),
+      remaining: standardRemaining,
       retryAfterSec: 0,
       scope: params.scope,
       tier: params.tier,
@@ -201,9 +272,11 @@ export function createTieredRateLimiter(overrides?: Partial<TieredRateLimitConfi
   function sendBlockedResponse(res: Response, decision: RateLimitDecision): void {
     applyHeaders(res, decision);
     const errorMessage =
-      decision.code === 'FREE_RATE_LIMITED'
-        ? `Free tier limit reached. Upgrade to Pro for expanded readings or wait ${decision.retryAfterSec} seconds.`
-        : `Too many requests. Please wait ${decision.retryAfterSec} seconds and try again.`;
+      decision.code === 'FREE_ANONYMOUS_DAILY_LIMIT'
+        ? `Daily anonymous limit (${decision.limit} reads/day) reached. Sign in with Google or upgrade to Pro to continue.`
+        : decision.code === 'FREE_RATE_LIMITED'
+          ? `Free tier limit reached. Upgrade to Pro for expanded readings or wait ${decision.retryAfterSec} seconds.`
+          : `Too many requests. Please wait ${decision.retryAfterSec} seconds and try again.`;
     res.status(429).json({
       error: errorMessage,
       code: decision.code,

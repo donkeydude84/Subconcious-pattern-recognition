@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { Check, Lock, Sparkles, X } from 'lucide-react';
 import type { CheckoutIntent, UserTier } from '../types/analysis.ts';
 import { CHECKOUT_PLANS, CHECKOUT_PLAN_ORDER } from '../lib/checkoutIntent.ts';
+import { SubtextApiError, postBillingCheckout } from '../services/api.ts';
 import type { PlanState } from '../utils/storage.ts';
 
 interface UpgradeModalProps {
@@ -10,6 +11,9 @@ interface UpgradeModalProps {
   initialIntent: CheckoutIntent;
   planState: PlanState;
   userTier: UserTier;
+  entryCount?: number;
+  authUid?: string | null;
+  authEmail?: string | null;
   devTierHeadersEnabled: boolean;
   onSelectPlanState: (next: PlanState) => void;
   onTrackCheckoutIntent: (
@@ -55,7 +59,13 @@ const TRIGGER_COPY: Record<string, { eyebrow: string; title: string; detail: str
     eyebrow: 'LONGITUDINAL ARC SYNTHESIS',
     title: 'Connect loops across your archive.',
     detail:
-      'Choose a one-time $29 Deep Audit (30 entries, no subscription) or Pro ($14.99/mo or $119/yr) for ongoing memory.',
+      'Choose a one-time $29 Deep Audit (unlocked at Entry #10, powered by gemini-4-carbon) or Pro ($14.99/mo or $119/yr).',
+  },
+  deep_audit_entry_10: {
+    eyebrow: 'ENTRY #10 · DEEP PATTERN AUDIT',
+    title: 'Unlock your 10-entry Deep Pattern Audit.',
+    detail:
+      'One-time $29 synthesis across up to 30 compact Ledger Records powered by gemini-4-carbon.',
   },
   payload_limit: {
     eyebrow: 'PAYLOAD LIMIT REACHED',
@@ -65,9 +75,9 @@ const TRIGGER_COPY: Record<string, { eyebrow: string; title: string; detail: str
   },
   rate_limit: {
     eyebrow: 'FREE LIMIT REACHED',
-    title: 'Remove the 15-minute Free cap.',
+    title: 'Remove the anonymous daily cap.',
     detail:
-      'You reached the Free tier reading limit. Upgrade to Pro for expanded session limits and full un-gated case files.',
+      'Free anonymous reads cap at 3/day per IP. Sign in with Google or upgrade to Pro for expanded readings.',
   },
   header: DEFAULT_TRIGGER_COPY,
 };
@@ -76,6 +86,9 @@ export default function UpgradeModal({
   triggerSource,
   initialIntent,
   planState,
+  entryCount = 0,
+  authUid = null,
+  authEmail = null,
   devTierHeadersEnabled,
   onSelectPlanState,
   onTrackCheckoutIntent,
@@ -83,6 +96,7 @@ export default function UpgradeModal({
 }: UpgradeModalProps) {
   const [selectedIntent, setSelectedIntent] = useState<CheckoutIntent>(initialIntent);
   const [checkoutNote, setCheckoutNote] = useState<string | null>(null);
+  const [checkoutBusy, setCheckoutBusy] = useState(false);
 
   useEffect(() => {
     setSelectedIntent(initialIntent);
@@ -108,15 +122,39 @@ export default function UpgradeModal({
     onTrackCheckoutIntent(intent, 'select');
   }
 
-  function handleCheckoutCta() {
+  async function handleCheckoutCta() {
+    if (checkoutBusy) return;
     onTrackCheckoutIntent(selectedIntent, 'checkout_cta');
     if (activePlan.checkoutEnvUrl) {
       window.open(activePlan.checkoutEnvUrl, '_blank', 'noopener,noreferrer');
       return;
     }
-    setCheckoutNote(
-      `Checkout intent recorded: ${activePlan.label} (${activePlan.priceLabel}, id="${selectedIntent}"). Connect VITE_CHECKOUT_URL_${selectedIntent.toUpperCase()} to launch live billing.`
-    );
+
+    setCheckoutBusy(true);
+    setCheckoutNote(null);
+    try {
+      const res = await postBillingCheckout({
+        intent: selectedIntent,
+        entryCount,
+        email: authEmail,
+        uid: authUid,
+      });
+      if (res.mode === 'stripe' && res.checkoutUrl) {
+        window.location.assign(res.checkoutUrl);
+        return;
+      }
+      setCheckoutNote(res.message);
+    } catch (err) {
+      if (err instanceof SubtextApiError) {
+        setCheckoutNote(err.message);
+      } else {
+        setCheckoutNote(
+          `Checkout intent recorded: ${activePlan.label} (${activePlan.priceLabel}, id="${selectedIntent}").`
+        );
+      }
+    } finally {
+      setCheckoutBusy(false);
+    }
   }
 
   const presets: Array<{ label: string; desc: string; state: PlanState }> = [
@@ -245,6 +283,17 @@ export default function UpgradeModal({
                           {plan.badge}
                         </span>
                       )}
+                      {intentKey === 'deep_audit_29' && (
+                        <span
+                          className={`rounded px-1.5 py-0.5 font-mono text-[9px] font-semibold border ${
+                            entryCount >= 10
+                              ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                              : 'bg-[#0F1117] border-[#2B3242] text-[#8C93A0]'
+                          }`}
+                        >
+                          {entryCount >= 10 ? 'ENTRY #10 UNLOCKED' : `ENTRY ${entryCount}/10`}
+                        </span>
+                      )}
                     </div>
                     <p className="text-[11px] text-[#8C93A0] leading-snug">{plan.summary}</p>
                   </div>
@@ -282,11 +331,12 @@ export default function UpgradeModal({
         <div className="space-y-2.5">
           <button
             type="button"
-            onClick={handleCheckoutCta}
-            className="min-h-[44px] w-full rounded-xl bg-[#D9383A] hover:bg-[#E24446] text-xs font-semibold text-[#ECEAE4] inline-flex items-center justify-center gap-2 transition-colors"
+            disabled={checkoutBusy}
+            onClick={() => void handleCheckoutCta()}
+            className="min-h-[44px] w-full rounded-xl bg-[#D9383A] hover:bg-[#E24446] text-xs font-semibold text-[#ECEAE4] inline-flex items-center justify-center gap-2 transition-colors disabled:opacity-50"
           >
             <Sparkles className="w-4 h-4 shrink-0" aria-hidden="true" />
-            <span>{activePlan.ctaLabel}</span>
+            <span>{checkoutBusy ? 'Preparing Checkout...' : activePlan.ctaLabel}</span>
           </button>
 
           <p className="text-center font-mono text-[10px] text-[#8C93A0]">

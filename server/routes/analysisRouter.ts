@@ -5,12 +5,18 @@ import {
   TierGateError,
   analyzeEntry,
   extractErrorStatus,
+  runDeepAudit,
   sanitizePreviousEntries,
   synthesizeLedger,
 } from '../analyzer.ts';
 import {
+  buildDeterministicCrisisResult,
+  detectCrisisKeywords,
+} from '../crisisCheck.ts';
+import {
   createTieredRateLimiter,
   getClientIp,
+  resolveAuthUserId,
   resolveSessionId,
 } from '../middleware/rateLimit.ts';
 import { getArchetypeAsset } from '../../src/lib/archetypeAssets.ts';
@@ -323,13 +329,27 @@ analysisRouter.post('/api/leads', async (req: Request, res: Response) => {
 });
 
 analysisRouter.post('/api/analyze', async (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as Partial<AnalyzeRequestPayload>;
+
+  // Deterministic crisis pre-check runs BEFORE rate limiting or Gemini inference.
+  if (
+    body.inputKind === 'text' &&
+    typeof body.text === 'string' &&
+    detectCrisisKeywords(body.text).matched
+  ) {
+    res.status(200).json(buildDeterministicCrisisResult());
+    return;
+  }
+
   const entitlement = await resolveUserEntitlement(req);
   const sessionId = resolveSessionId(req, res);
+  const authUserId = resolveAuthUserId(req);
   const decision = rateLimiter.check({
     ip: getClientIp(req),
     sessionId,
     tier: entitlement.tier,
     scope: 'analyze',
+    isAuthenticated: Boolean(authUserId),
   });
   if (!decision.allowed) {
     rateLimiter.sendBlockedResponse(res, decision);
@@ -338,9 +358,9 @@ analysisRouter.post('/api/analyze', async (req: Request, res: Response) => {
   rateLimiter.applyHeaders(res, decision);
 
   const { controller, didTimeout, cleanup } = attachAbortController(res);
+  let payload: AnalyzeRequestPayload | null = null;
 
   try {
-    const body = (req.body ?? {}) as Partial<AnalyzeRequestPayload>;
     if (body.inputKind !== 'text' && body.inputKind !== 'audio') {
       res.status(400).json({
         error: 'Invalid inputKind. Expected "text" or "audio".',
@@ -371,7 +391,7 @@ analysisRouter.post('/api/analyze', async (req: Request, res: Response) => {
     const isFirstCaseFile =
       Boolean(body.isFirstCaseFile) && entitlement.canUseFirstCaseFile;
 
-    const payload: AnalyzeRequestPayload = {
+    payload = {
       inputKind,
       voiceMode,
       text: typeof body.text === 'string' ? body.text : undefined,
@@ -389,6 +409,14 @@ analysisRouter.post('/api/analyze', async (req: Request, res: Response) => {
   } catch (err) {
     handleRouteError(err, res, entitlement, didTimeout());
   } finally {
+    // Drop references to raw uploaded audio immediately after inference
+    if (payload) {
+      payload.audioBase64 = undefined;
+      payload = null;
+    }
+    if (body && typeof body === 'object' && 'audioBase64' in body) {
+      body.audioBase64 = undefined;
+    }
     cleanup();
   }
 });
@@ -433,6 +461,56 @@ analysisRouter.post('/api/synthesize', async (req: Request, res: Response) => {
     const entries = sanitizePreviousEntries(body.entries, maxSanitize);
 
     const synthesis = await synthesizeLedger(entries, voiceMode, {
+      userTier: entitlement.tier,
+      accessMode,
+      signal: controller.signal,
+    });
+
+    if (!res.writableEnded) {
+      res.status(200).json(synthesis);
+    }
+  } catch (err) {
+    handleRouteError(err, res, entitlement, didTimeout());
+  } finally {
+    cleanup();
+  }
+});
+
+analysisRouter.post('/api/deep-audit', async (req: Request, res: Response) => {
+  const entitlement = await resolveUserEntitlement(req);
+  const sessionId = resolveSessionId(req, res);
+  const decision = rateLimiter.check({
+    ip: getClientIp(req),
+    sessionId,
+    tier: entitlement.tier,
+    scope: 'synthesize',
+  });
+  if (!decision.allowed) {
+    rateLimiter.sendBlockedResponse(res, decision);
+    return;
+  }
+  rateLimiter.applyHeaders(res, decision);
+
+  const { controller, didTimeout, cleanup } = attachAbortController(res);
+
+  try {
+    const body = (req.body ?? {}) as {
+      entries?: CompactLedgerEntry[];
+      voiceMode?: VoiceMode;
+    };
+
+    const voiceMode: VoiceMode = body.voiceMode === 'clinical' ? 'clinical' : 'detective';
+
+    let accessMode: SynthesisAccessMode = 'locked';
+    if (entitlement.hasDeepAuditCredit) {
+      accessMode = 'deep_audit';
+    } else if (entitlement.tier === 'pro') {
+      accessMode = 'pro';
+    }
+
+    const entries = sanitizePreviousEntries(body.entries, 30);
+
+    const synthesis = await runDeepAudit(entries, voiceMode, {
       userTier: entitlement.tier,
       accessMode,
       signal: controller.signal,

@@ -139,9 +139,12 @@ export interface HealthStatus {
   configured: boolean;
   model: string;
   freeModel?: string;
+  deepAuditModel?: string;
   fallbackModels?: string[];
   devTierHeadersEnabled?: boolean;
   scoreApiDisabled?: boolean;
+  freeAnonymousDailyLimit?: number;
+  stripeConfigured?: boolean;
   freeRateLimit?: {
     analyzePer15Min: number;
     synthesizePer15Min: number;

@@ -1,0 +1,32 @@
+{
+  "name": "Subtext — Subconscious Pattern Ledger",
+  "short_name": "Subtext",
+  "description": "Voice-first subconscious pattern ledger for audio and text entries with contradiction receipts and longitudinal memory.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#07080A",
+  "theme_color": "#07080A",
+  "categories": ["lifestyle", "productivity", "journal"],
+  "icons": [
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

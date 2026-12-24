@@ -2,10 +2,12 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronUp,
+  Cloud,
   Download,
   FileText,
   Lock,
   Mic,
+  Settings,
   Sparkles,
   Trash2,
 } from 'lucide-react';
@@ -15,6 +17,7 @@ import EntryComposer from './components/EntryComposer.tsx';
 import FollowUpDrawer from './components/FollowUpDrawer.tsx';
 import LedgerArcMap from './components/LedgerArcMap.tsx';
 import LiveClock from './components/LiveClock.tsx';
+import SettingsModal from './components/SettingsModal.tsx';
 import SynthesisView from './components/SynthesisView.tsx';
 import UpgradeModal from './components/UpgradeModal.tsx';
 import {
@@ -27,14 +30,28 @@ import {
   resolveDefaultCheckoutIntent,
 } from './lib/checkoutIntent.ts';
 import {
+  isFirebaseConfigured,
+  signInWithGoogle,
+  signOutUser,
+  subscribeToAuthChanges,
+  type AuthUserProfile,
+} from './lib/firebase.ts';
+import {
+  deleteAllCloudLedgerData,
+  fetchLastLedgerRecordsFromCloud,
+  saveLedgerRecordToCloud,
+} from './lib/firestoreLedger.ts';
+import {
   SubtextApiError,
   fetchHealth,
   postAnalyzeEntry,
+  postDeepAudit,
   postSynthesizeLedger,
   type DevEntitlementHeaders,
 } from './services/api.ts';
 import type {
   CheckoutIntent,
+  CompactLedgerEntry,
   HealthStatus,
   InputKind,
   LeadCaptureState,
@@ -46,6 +63,7 @@ import type {
 } from './types/analysis.ts';
 import { downloadTextFile, formatChargeOutOfTen } from './utils/export.ts';
 import {
+  clearAllLocalData,
   exportFullArchiveJson,
   loadDraftText,
   loadEntries,
@@ -138,8 +156,14 @@ export default function App() {
     triggerSource: string;
     intent: CheckoutIntent;
   } | null>(null);
+  const [authUser, setAuthUser] = useState<AuthUserProfile | null>(null);
+  const [cloudRecords, setCloudRecords] = useState<CompactLedgerEntry[]>([]);
+  const [showSettings, setShowSettings] = useState(false);
+  const [dismissSignInBanner, setDismissSignInBanner] = useState(false);
   const [storageWarning, setStorageWarning] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
+  const firebaseConfigured = isFirebaseConfigured();
 
   const mainRef = useRef<HTMLElement | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
@@ -209,6 +233,25 @@ export default function App() {
     });
     return () => {
       active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    const unsubscribe = subscribeToAuthChanges((user) => {
+      if (!active) return;
+      setAuthUser(user);
+      if (user) {
+        void fetchLastLedgerRecordsFromCloud(user.uid, 20).then((records) => {
+          if (active) setCloudRecords(records);
+        });
+      } else {
+        setCloudRecords([]);
+      }
+    });
+    return () => {
+      active = false;
+      unsubscribe();
     };
   }, []);
 
@@ -349,8 +392,19 @@ export default function App() {
     abortControllerRef.current = controller;
 
     const priorLimit = userTier === 'pro' ? 20 : isFirstCaseFile ? 3 : 0;
-    const priorToSend =
-      includePriorLedger && priorLimit > 0 ? compactLedger.slice(0, priorLimit) : [];
+    let priorToSend: CompactLedgerEntry[] = [];
+    if (includePriorLedger && priorLimit > 0) {
+      if (authUser) {
+        const latestCloud = await fetchLastLedgerRecordsFromCloud(authUser.uid, 20);
+        const mergedMap = new Map<string, CompactLedgerEntry>();
+        for (const rec of [...latestCloud, ...compactLedger]) {
+          if (!mergedMap.has(rec.id)) mergedMap.set(rec.id, rec);
+        }
+        priorToSend = Array.from(mergedMap.values()).slice(0, priorLimit);
+      } else {
+        priorToSend = compactLedger.slice(0, priorLimit);
+      }
+    }
 
     try {
       const data = await postAnalyzeEntry(
@@ -363,7 +417,7 @@ export default function App() {
           previousEntries: priorToSend,
           isFirstCaseFile,
         },
-        { signal: controller.signal, devHeaders }
+        { signal: controller.signal, devHeaders, authUid: authUser?.uid ?? null }
       );
 
       const newEntry: StoredEntry = {
@@ -386,6 +440,13 @@ export default function App() {
       };
 
       setEntries((prev) => [newEntry, ...prev]);
+      if (authUser && !data.crisis_flag) {
+        void saveLedgerRecordToCloud(authUser.uid, newEntry).then((ok) => {
+          if (ok) {
+            void fetchLastLedgerRecordsFromCloud(authUser.uid, 20).then(setCloudRecords);
+          }
+        });
+      }
       setSelectedEntryId(newEntry.id);
       setDossierPaneMode('entry');
       setMobileView('dossier');
@@ -460,7 +521,7 @@ export default function App() {
           requestFirstCaseFile: synthesisAccessMode === 'first_case_file',
           requestDeepAudit: synthesisAccessMode === 'deep_audit',
         },
-        { devHeaders }
+        { devHeaders, authUid: authUser?.uid ?? null }
       );
       setSynthesis(data);
       if (synthesisAccessMode === 'first_case_file') {
@@ -488,6 +549,79 @@ export default function App() {
     } finally {
       setIsSynthesizing(false);
     }
+  }
+
+  async function handleRunDeepAudit() {
+    if (isSampleMode) {
+      handleOpenUpgrade('deep_audit_entry_10', 'deep_audit_29');
+      return;
+    }
+    if (realEntryCount < 10 || (!planState.deepAuditCredit && userTier !== 'pro')) {
+      handleOpenUpgrade('deep_audit_entry_10', 'deep_audit_29');
+      return;
+    }
+    const nonCrisisCompact = toCompactLedger(entries, 30);
+    if (nonCrisisCompact.length < 2 || isSynthesizing) return;
+
+    setSynthesisError(null);
+    setIsSynthesizing(true);
+    try {
+      const data = await postDeepAudit(
+        { entries: nonCrisisCompact, voiceMode },
+        { devHeaders, authUid: authUser?.uid ?? null }
+      );
+      setSynthesis(data);
+      if (planState.deepAuditCredit) {
+        setPlanState((prev) => ({ ...prev, deepAuditCredit: false }));
+      }
+      setDossierPaneMode('synthesis');
+      setMobileView('dossier');
+      scrollMainTop();
+    } catch (err) {
+      if (err instanceof SubtextApiError) {
+        setSynthesisError(err.message);
+        if (err.upgradeRequired || err.status === 402) {
+          handleOpenUpgrade('deep_audit_entry_10', 'deep_audit_29');
+        }
+      } else {
+        setSynthesisError(
+          err instanceof Error ? err.message : 'Unable to run Deep Pattern Audit.'
+        );
+      }
+    } finally {
+      setIsSynthesizing(false);
+    }
+  }
+
+  async function handleDeleteAllData() {
+    if (authUser) {
+      await deleteAllCloudLedgerData(authUser.uid);
+      setCloudRecords([]);
+    }
+    clearAllLocalData();
+    setEntries([]);
+    setSynthesis(null);
+    setDraftText('');
+    setSelectedEntryId(null);
+    setActiveArchetypeFilter(null);
+    setActiveMotifFilter(null);
+    setFollowUpTarget(null);
+    setThreadPrompt(null);
+    setErrorMessage(null);
+    setSynthesisError(null);
+    setLeadState({
+      submitted: false,
+      dismissed: false,
+      updatedAt: '',
+      weeklyBriefingOptIn: false,
+    });
+    setPlanState({
+      tier: 'free',
+      firstCaseUnlocked: true,
+      firstCaseCompleted: false,
+      deepAuditCredit: false,
+    });
+    setMobileView('capture');
   }
 
   function handleSelectEntry(id: string) {
@@ -587,6 +721,37 @@ export default function App() {
               </button>
             ))}
           </div>
+        </div>
+      )}
+
+      {!isSampleMode && !authUser && realEntryCount >= 1 && !dismissSignInBanner && (
+        <div className="rounded-xl border border-[#2B3242] bg-[#0F1117] p-3.5 space-y-2.5">
+          <div className="flex items-start justify-between gap-2">
+            <div className="space-y-1">
+              <p className="font-mono text-[10px] tracking-wider text-[#D9383A] inline-flex items-center gap-1.5">
+                <Cloud className="w-3 h-3 shrink-0" aria-hidden="true" />
+                <span>SYNC ENTRY #2+ · 20-ENTRY MEMORY</span>
+              </p>
+              <p className="text-xs text-[#C7C3BA] leading-snug">
+                Sign in with Google to save compact Ledger Records in Firestore and detect recurring loops automatically.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setDismissSignInBanner(true)}
+              className="min-h-[44px] px-2 font-mono text-[10px] text-[#8C93A0] hover:text-[#ECEAE4] shrink-0"
+            >
+              Later
+            </button>
+          </div>
+          <button
+            type="button"
+            onClick={() => setShowSettings(true)}
+            className="min-h-[44px] w-full rounded-lg border border-[#2B3242] bg-[#07080B] hover:border-[#D9383A]/55 text-xs font-medium text-[#ECEAE4] inline-flex items-center justify-center gap-2"
+          >
+            <Cloud className="w-3.5 h-3.5 text-[#D9383A]" aria-hidden="true" />
+            <span>{firebaseConfigured ? 'Connect Google Account' : 'Cloud & Privacy Settings'}</span>
+          </button>
         </div>
       )}
 
@@ -696,6 +861,22 @@ export default function App() {
                   </span>
                 </>
               )}
+            </button>
+          )}
+
+          {visibleEntries.length >= 10 && (
+            <button
+              type="button"
+              onClick={() => void handleRunDeepAudit()}
+              disabled={isSynthesizing}
+              className="min-h-[44px] w-full px-3.5 rounded-lg border border-[#D9383A]/55 bg-[#D9383A]/15 hover:bg-[#D9383A]/25 text-xs font-semibold text-[#ECEAE4] inline-flex items-center justify-center gap-2 transition-colors disabled:opacity-50"
+            >
+              <Sparkles className="w-3.5 h-3.5 text-[#D9383A]" aria-hidden="true" />
+              <span>
+                {planState.deepAuditCredit || userTier === 'pro'
+                  ? 'Run Deep Pattern Audit (gemini-4-carbon)'
+                  : 'Unlock Entry #10 Deep Pattern Audit ($29)'}
+              </span>
             </button>
           )}
 
@@ -878,6 +1059,15 @@ export default function App() {
                   : 'Upgrade'}
             </button>
 
+            <button
+              type="button"
+              onClick={() => setShowSettings(true)}
+              aria-label="Archive and privacy settings"
+              className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-lg border border-[#1E232E] bg-[#0F1117] text-[#8C93A0] hover:text-[#ECEAE4] hover:border-[#2B3242] transition-colors"
+            >
+              <Settings className="w-4 h-4" aria-hidden="true" />
+            </button>
+
             <span className="hidden sm:inline-flex items-center px-2.5 h-9 rounded-lg bg-[#0F1117] border border-[#1E232E] text-[#ECEAE4]">
               CASE #{nextEntryNumber} ·{' '}
               <span className={`ml-1 ${totalLoopsCaught > 0 ? 'text-[#D9383A]' : 'text-[#8C93A0]'}`}>
@@ -1005,6 +1195,9 @@ export default function App() {
           initialIntent={upgradeSheet.intent}
           planState={planState}
           userTier={effectiveTier}
+          entryCount={realEntryCount}
+          authUid={authUser?.uid ?? null}
+          authEmail={authUser?.email ?? null}
           devTierHeadersEnabled={Boolean(healthStatus?.devTierHeadersEnabled)}
           onSelectPlanState={(next) => {
             setSynthesisError(null);
@@ -1012,6 +1205,35 @@ export default function App() {
           }}
           onTrackCheckoutIntent={handleTrackCheckoutIntent}
           onClose={() => setUpgradeSheet(null)}
+        />
+      )}
+
+      {showSettings && (
+        <SettingsModal
+          authUser={authUser}
+          firebaseConfigured={firebaseConfigured}
+          entryCount={entries.length}
+          cloudSyncCount={cloudRecords.length}
+          onSignIn={async () => {
+            const profile = await signInWithGoogle();
+            setAuthUser(profile);
+            const recs = await fetchLastLedgerRecordsFromCloud(profile.uid, 20);
+            setCloudRecords(recs);
+          }}
+          onSignOut={async () => {
+            await signOutUser();
+            setAuthUser(null);
+            setCloudRecords([]);
+          }}
+          onExportJson={() =>
+            downloadTextFile(
+              `subtext-backup-${new Date().toISOString().slice(0, 10)}.json`,
+              exportFullArchiveJson(entries),
+              'application/json;charset=utf-8'
+            )
+          }
+          onDeleteAllData={handleDeleteAllData}
+          onClose={() => setShowSettings(false)}
         />
       )}
     </div>

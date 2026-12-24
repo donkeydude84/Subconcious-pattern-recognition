@@ -1,4 +1,8 @@
 import { GoogleGenAI } from '@google/genai';
+import {
+  buildDeterministicCrisisResult,
+  detectCrisisKeywords,
+} from './crisisCheck.ts';
 import type {
   AnalysisResult,
   AnalyzeRequestPayload,
@@ -339,6 +343,22 @@ export function getModelChain(tier: UserTier = 'pro'): string[] {
     }
   }
   return Array.from(new Set([primary, ...fallbacks]));
+}
+
+export function getDeepAuditModel(): string {
+  return process.env.GEMINI_DEEP_AUDIT_MODEL?.trim() || 'gemini-4-carbon';
+}
+
+export function getDeepAuditModelChain(): string[] {
+  const primary = getDeepAuditModel();
+  const rawFallbacks = process.env.GEMINI_FALLBACK_MODELS;
+  if (rawFallbacks !== undefined) {
+    const trimmed = rawFallbacks.trim();
+    if (!trimmed || trimmed.toLowerCase() === 'none') {
+      return [primary];
+    }
+  }
+  return Array.from(new Set([primary, getConfiguredModel('pro'), ...DEFAULT_FALLBACK_MODELS]));
 }
 
 function getAiClient(): GoogleGenAI {
@@ -944,11 +964,12 @@ async function runInteractionWithRetry(
     schema: Record<string, unknown>;
     tier: UserTier;
     enableThinking: boolean;
+    modelChain?: string[];
   },
   signal?: AbortSignal
 ): Promise<Record<string, unknown>> {
   const ai = getAiClient();
-  const models = getModelChain(params.tier);
+  const models = params.modelChain && params.modelChain.length > 0 ? params.modelChain : getModelChain(params.tier);
 
   let lastError: unknown;
   for (let modelIdx = 0; modelIdx < models.length; modelIdx++) {
@@ -1086,20 +1107,34 @@ export async function analyzeEntry(
         `Entry exceeds the ${MAX_TEXT_CHARS.toLocaleString()} character limit.`
       );
     }
+    // Deterministic crisis pre-check runs BEFORE calling Gemini
+    if (detectCrisisKeywords(cleanText).matched) {
+      return buildDeterministicCrisisResult();
+    }
   }
 
   let cleanAudioBase64: string | undefined;
+  let audioBuffer: Buffer | null = null;
   if (payload.inputKind === 'audio') {
     if (!payload.audioBase64 || typeof payload.audioBase64 !== 'string') {
       throw new Error('Audio payload is missing.');
     }
     cleanAudioBase64 = stripBase64DataPrefix(payload.audioBase64);
     const maxBytes = tier === 'pro' ? MAX_AUDIO_BYTES_PRO : MAX_AUDIO_BYTES_FREE;
-    const byteSize = estimateBase64Bytes(cleanAudioBase64);
-    if (byteSize === 0) {
+    const estBytes = estimateBase64Bytes(cleanAudioBase64);
+    if (estBytes === 0) {
       throw new Error('Audio payload is empty.');
     }
-    if (byteSize > maxBytes) {
+    // Decode in memory to verify actual byte length, then zero & discard immediately in finally
+    audioBuffer = Buffer.from(cleanAudioBase64, 'base64');
+    if (audioBuffer.byteLength === 0) {
+      audioBuffer.fill(0);
+      audioBuffer = null;
+      throw new Error('Audio payload is empty.');
+    }
+    if (audioBuffer.byteLength > maxBytes) {
+      audioBuffer.fill(0);
+      audioBuffer = null;
       throw new PayloadLimitError(
         tier === 'free'
           ? 'Free audio entries are capped at ~60 seconds (1.5 MB). Upgrade to Pro for 5-minute recordings.'
@@ -1145,26 +1180,10 @@ export async function analyzeEntry(
       : promptText;
   };
 
-  const raw = await runInteractionWithRetry(
-    {
-      input: buildInput(),
-      systemInstruction: SYSTEM_INSTRUCTION,
-      schema: ANALYSIS_RESPONSE_SCHEMA,
-      tier: effectiveModelTier,
-      enableThinking,
-    },
-    signal
-  );
-
-  let normalized = normalizeResult(raw, voiceMode, validPriorIds);
-
-  if (hasAnyProhibitedContent(normalized)) {
-    const offending = findAllProhibitedInResult(normalized);
-    const retryRaw = await runInteractionWithRetry(
+  try {
+    const raw = await runInteractionWithRetry(
       {
-        input: buildInput(
-          `Your previous draft contained prohibited terms (${offending.join(', ')}). Rewrite strictly obeying the Hard Blacklist and Banned Diagnosis List.`
-        ),
+        input: buildInput(),
         systemInstruction: SYSTEM_INSTRUCTION,
         schema: ANALYSIS_RESPONSE_SCHEMA,
         tier: effectiveModelTier,
@@ -1172,14 +1191,39 @@ export async function analyzeEntry(
       },
       signal
     );
-    normalized = normalizeResult(retryRaw, voiceMode, validPriorIds);
+
+    let normalized = normalizeResult(raw, voiceMode, validPriorIds);
 
     if (hasAnyProhibitedContent(normalized)) {
-      normalized = scrubProhibitedContent(normalized);
-    }
-  }
+      const offending = findAllProhibitedInResult(normalized);
+      const retryRaw = await runInteractionWithRetry(
+        {
+          input: buildInput(
+            `Your previous draft contained prohibited terms (${offending.join(', ')}). Rewrite strictly obeying the Hard Blacklist and Banned Diagnosis List.`
+          ),
+          systemInstruction: SYSTEM_INSTRUCTION,
+          schema: ANALYSIS_RESPONSE_SCHEMA,
+          tier: effectiveModelTier,
+          enableThinking,
+        },
+        signal
+      );
+      normalized = normalizeResult(retryRaw, voiceMode, validPriorIds);
 
-  return applyTierGating(normalized, tier, isFirstCaseFile);
+      if (hasAnyProhibitedContent(normalized)) {
+        normalized = scrubProhibitedContent(normalized);
+      }
+    }
+
+    return applyTierGating(normalized, tier, isFirstCaseFile);
+  } finally {
+    // Discard in-memory audio buffers immediately after inference
+    if (audioBuffer) {
+      audioBuffer.fill(0);
+      audioBuffer = null;
+    }
+    cleanAudioBase64 = undefined;
+  }
 }
 
 function normalizeSynthesis(
@@ -1239,6 +1283,7 @@ export interface SynthesizeOptions {
   userTier?: UserTier;
   accessMode?: SynthesisAccessMode;
   signal?: AbortSignal;
+  modelChain?: string[];
 }
 
 export async function synthesizeLedger(
@@ -1294,6 +1339,7 @@ export async function synthesizeLedger(
       schema: SYNTHESIS_RESPONSE_SCHEMA,
       tier: 'pro',
       enableThinking: true,
+      modelChain: options.modelChain,
     },
     signal
   );
@@ -1332,6 +1378,7 @@ export async function synthesizeLedger(
         schema: SYNTHESIS_RESPONSE_SCHEMA,
         tier: 'pro',
         enableThinking: true,
+        modelChain: options.modelChain,
       },
       signal
     );
@@ -1339,4 +1386,19 @@ export async function synthesizeLedger(
   }
 
   return normalizeSynthesis(raw, voiceMode, validIds, entries.length);
+}
+
+export async function runDeepAudit(
+  rawEntries: CompactLedgerEntry[],
+  requestedVoiceMode: VoiceMode,
+  options: Omit<SynthesizeOptions, 'modelChain'> = {}
+): Promise<LedgerSynthesisResult> {
+  return synthesizeLedger(rawEntries, requestedVoiceMode, {
+    ...options,
+    accessMode:
+      options.accessMode === 'deep_audit' || options.userTier === 'pro'
+        ? options.accessMode ?? 'deep_audit'
+        : 'locked',
+    modelChain: getDeepAuditModelChain(),
+  });
 }

@@ -269,4 +269,38 @@ for (const loop of sampleSynth.dominant_loops) {
   }
 }
 
-console.log('VERIFY_SUBTEXT: PASS (all static, asset, runtime, monetization & sample-case assertions succeeded)');
+// 2g. PWA, crisis pre-check, deep-audit, billing, and anonymous daily limit checks
+readSource('server/crisisCheck.ts');
+assert.match(routesSrc, /detectCrisisKeywords/, 'analysisRouter must run deterministic crisis pre-check');
+assert.match(routesSrc, /\/api\/deep-audit/, 'analysisRouter must expose /api/deep-audit');
+assert.match(analysisSrc, /gemini-4-carbon/, 'analyzer.ts must default deep audit model to gemini-4-carbon');
+assert.match(analysisSrc, /audioBuffer\.fill\(0\)/, 'analyzer.ts must zero audioBuffer in memory after inference');
+
+const billingSrc = readSource('server/routes/billingRouter.ts');
+assert.match(billingSrc, /\/api\/billing\/checkout\/archive/, 'billingRouter must expose archive checkout');
+assert.match(billingSrc, /\/api\/billing\/checkout\/deep-audit/, 'billingRouter must expose deep-audit checkout');
+assert.match(billingSrc, /DEEP_AUDIT_UNLOCK_ENTRY = 10/, 'billingRouter must enforce Entry #10 unlock threshold');
+
+const rateLimitSrc = readSource('server/middleware/rateLimit.ts');
+assert.match(rateLimitSrc, /FREE_ANONYMOUS_DAILY_LIMIT/, 'rateLimit.ts must define FREE_ANONYMOUS_DAILY_LIMIT');
+assert.match(rateLimitSrc, /FREE_ANONYMOUS_DAILY_MAX/, 'rateLimit.ts must honor FREE_ANONYMOUS_DAILY_MAX');
+
+for (const rel of [
+  'public/manifest.json',
+  'public/sw.js',
+  'public/icons/icon-192.png',
+  'public/icons/icon-512.png',
+  'public/icons/icon-maskable-512.png',
+  'public/icons/apple-touch-icon.png',
+  'public/og-card.png',
+]) {
+  const fullPath = path.join(root, rel);
+  assert.ok(fs.existsSync(fullPath), `Missing PWA asset: ${rel}`);
+  assert.ok(fs.statSync(fullPath).size > 200, `PWA asset unexpectedly small: ${rel}`);
+}
+
+const indexHtmlSrc = readSource('index.html');
+assert.match(indexHtmlSrc, /rel="manifest"\s+href="\/manifest\.json"/, 'index.html must link manifest.json');
+assert.match(indexHtmlSrc, /property="og:image"\s+content="\/og-card\.png"/, 'index.html must include og:image');
+
+console.log('VERIFY_SUBTEXT: PASS (all static, asset, PWA, security, runtime, monetization & sample-case assertions succeeded)');
