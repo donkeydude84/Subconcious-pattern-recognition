@@ -1,97 +1,73 @@
-import 'dotenv/config';
+import dotenv from 'dotenv';
 import express from 'express';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { analyzeEntry, extractErrorStatus } from './server/analyzer.ts';
-import type { AnalyzeRequestPayload } from './src/types/analysis.ts';
+import { getConfiguredModel, getModelChain } from './server/analyzer.ts';
+import { analysisRouter } from './server/routes/analysisRouter.ts';
+import { DEFAULT_RATE_LIMITS } from './server/middleware/rateLimit.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+// Load .env.local first (higher precedence than .env); existing shell env vars still win.
+dotenv.config({ path: path.resolve(__dirname, '.env.local') });
+dotenv.config({ path: path.resolve(__dirname, '.env') });
+
 const PORT = Number(process.env.PORT) || 3000;
 const isProduction = process.env.NODE_ENV === 'production';
+
+function isDevTierHeadersEnabled(): boolean {
+  return (
+    process.env.NODE_ENV !== 'production' &&
+    process.env.ALLOW_DEV_TIER_HEADER === 'true'
+  );
+}
 
 async function startServer() {
   const app = express();
 
+  app.disable('x-powered-by');
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    next();
+  });
+
   app.use(express.json({ limit: '25mb' }));
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true });
+    res.json({
+      ok: true,
+      configured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+      model: getConfiguredModel('pro'),
+      freeModel: getConfiguredModel('free'),
+      fallbackModels: getModelChain('pro').slice(1),
+      devTierHeadersEnabled: isDevTierHeadersEnabled(),
+      scoreApiDisabled: true,
+      freeRateLimit: {
+        analyzePer15Min: DEFAULT_RATE_LIMITS.analyze.free.max,
+        synthesizePer15Min: DEFAULT_RATE_LIMITS.synthesize.free.max,
+      },
+    });
   });
 
-  app.post('/api/analyze', async (req, res) => {
-    try {
-      const body = req.body as Partial<AnalyzeRequestPayload> | undefined;
-      if (!body || (body.inputKind !== 'text' && body.inputKind !== 'audio')) {
-        res.status(400).json({ error: 'Invalid inputKind. Expected "text" or "audio".' });
-        return;
-      }
+  app.use(analysisRouter);
 
-      if (body.inputKind === 'text') {
-        const text = typeof body.text === 'string' ? body.text.trim() : '';
-        if (!text) {
-          res.status(400).json({ error: 'Text entry cannot be empty.' });
-          return;
-        }
-        if (text.length > 30000) {
-          res.status(400).json({ error: 'Text entry exceeds the 30,000-character limit.' });
-          return;
-        }
-      }
-
-      if (body.inputKind === 'audio') {
-        const audioBase64 = typeof body.audioBase64 === 'string' ? body.audioBase64.trim() : '';
-        if (!audioBase64) {
-          res.status(400).json({ error: 'Audio recording data is required.' });
-          return;
-        }
-        if (audioBase64.length > 22_000_000) {
-          res.status(400).json({ error: 'Audio clip is too large. Please keep recordings under ~15 MB.' });
-          return;
-        }
-      }
-
-      const voiceMode = body.voiceMode === 'clinical' ? 'clinical' : 'detective';
-      const previousEntries = Array.isArray(body.previousEntries) ? body.previousEntries : [];
-
-      const result = await analyzeEntry({
-        inputKind: body.inputKind,
-        text: body.text,
-        audioBase64: body.audioBase64,
-        audioMimeType: body.audioMimeType,
-        voiceMode,
-        previousEntries,
-      });
-
-      res.json(result);
-    } catch (error) {
-      const status = extractErrorStatus(error);
-      const rawMessage =
-        error instanceof Error ? error.message : 'Unable to analyze entry right now.';
-
-      let message = rawMessage;
-      if (
-        status === 401 ||
-        status === 403 ||
-        rawMessage.includes('API key not valid') ||
-        rawMessage.includes('API_KEY_INVALID') ||
-        rawMessage.includes('PERMISSION_DENIED') ||
-        rawMessage.includes('UNAUTHENTICATED')
-      ) {
-        message =
-          'Gemini API authentication failed. Please check or select a valid API key in Settings > Secrets.';
-      } else if (status === 429 || rawMessage.includes('RESOURCE_EXHAUSTED')) {
-        message =
-          'Gemini API quota limit reached. Wait a moment or select a billing-enabled API key in Settings > Secrets.';
-      }
-
-      console.warn(`Analysis request failed (HTTP ${status || 500}): ${message}`);
-
-      const httpStatus = status >= 400 && status < 600 ? status : 500;
-      res.status(httpStatus).json({ error: message });
-    }
+  // Always return JSON 404 for unknown /api routes before Vite/static middleware
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API route not found.' });
   });
+
+  // Serve public archetype WebP images and optional static audio assets in dev and prod
+  const publicImagesDir = path.resolve(__dirname, 'public/images');
+  if (fs.existsSync(publicImagesDir)) {
+    app.use('/images', express.static(publicImagesDir));
+  }
+  const publicAudioDir = path.resolve(__dirname, 'public/audio');
+  if (fs.existsSync(publicAudioDir)) {
+    app.use('/audio', express.static(publicAudioDir));
+  }
 
   if (!isProduction) {
     const { createServer: createViteServer } = await import('vite');
@@ -103,13 +79,15 @@ async function startServer() {
   } else {
     const distDir = path.resolve(__dirname, 'dist');
     app.use(express.static(distDir));
-    app.get('/{*splat}', (_req, res) => {
+    app.use((_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Subtext server listening on http://0.0.0.0:${PORT}`);
+    console.log(
+      `Subtext server listening on http://0.0.0.0:${PORT} (model: ${getConfiguredModel('pro')}, freeModel: ${getConfiguredModel('free')}, devTierHeaders: ${isDevTierHeadersEnabled()}, scoreApiDisabled: true, apiConfigured: ${Boolean(process.env.GEMINI_API_KEY?.trim())})`
+    );
   });
 }
 

@@ -69,14 +69,12 @@ function applySubtleFilmGrain(
 ): void {
   const imageData = ctx.getImageData(0, 0, width, height);
   const data = imageData.data;
-
   for (let i = 0; i < data.length; i += 4) {
     const noise = (Math.random() - 0.5) * 8; // ultra-subtle matte grain
     data[i] = Math.max(0, Math.min(255, (data[i] ?? 0) + noise));
     data[i + 1] = Math.max(0, Math.min(255, (data[i + 1] ?? 0) + noise));
     data[i + 2] = Math.max(0, Math.min(255, (data[i + 2] ?? 0) + noise));
   }
-
   ctx.putImageData(imageData, 0, 0);
 }
 
@@ -102,6 +100,7 @@ export async function renderArchetypeCardBlob(
   const canvas = document.createElement('canvas');
   canvas.width = width;
   canvas.height = height;
+
   const ctx = canvas.getContext('2d');
   if (!ctx) throw new Error('Canvas 2D context unavailable.');
 
@@ -124,15 +123,11 @@ export async function renderArchetypeCardBlob(
   const entryLabel = String(options.entryNumber).padStart(2, '0');
   ctx.fillStyle = '#7D8590';
   ctx.font = '500 24px "JetBrains Mono", "IBM Plex Mono", monospace';
-  if ('letterSpacing' in ctx) {
-    ctx.letterSpacing = '4px';
-  }
+  ctx.letterSpacing = '4px';
   ctx.fillText(`FORENSIC DOSSIER  //  ENTRY #${entryLabel}`, padX, y);
-  if ('letterSpacing' in ctx) {
-    ctx.letterSpacing = '0px';
-  }
+  ctx.letterSpacing = '0px';
 
-  // 3. Crimson Divider (#D9383A, 3px, 35% width, left-aligned)
+  // 3. Crimson Divider (#D9383A, 2px, 35% width, left-aligned)
   y += 44;
   ctx.fillStyle = '#D9383A';
   ctx.fillRect(padX, y, Math.round(width * 0.35), 3);
@@ -170,12 +165,7 @@ export async function renderArchetypeCardBlob(
   ctx.stroke();
 
   ctx.fillStyle = '#E6E8EC';
-  ctx.fillText(
-    statText,
-    padX + pillPaddingX,
-    y + 37,
-    maxWidth - pillPaddingX * 2
-  );
+  ctx.fillText(statText, padX + pillPaddingX, y + 37, maxWidth - pillPaddingX * 2);
 
   // 6. Viral Hook Quote (Medium sans, 42px, #D0D4DC)
   y += isStory ? 180 : 140;
@@ -235,7 +225,6 @@ export async function copyArchetypeCardPng(
   ) {
     return false;
   }
-
   try {
     const blob = await renderArchetypeCardBlob(options);
     await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
