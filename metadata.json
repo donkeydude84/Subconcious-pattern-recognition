@@ -1,0 +1,6 @@
+{
+  "name": "Subtext",
+  "description": "Minimalist narrative pattern and subtext analyzer for voice and text journal entries.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
